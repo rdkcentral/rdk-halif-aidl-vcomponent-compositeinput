@@ -29,6 +29,7 @@
 #include "service/vcomponent_CompositeInputService.h"
 #include "utility/vcomponent_CompositeInputHelper.h"
 #include "utility/vcomponent_CompositeInputParseConfig.h"
+#include "utility/vcomponent_CompositeInputAvProfile.h"
 
 #include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
@@ -289,9 +290,12 @@ bool CompositeInputManager::loadCapabilitiesFromConfig(const std::string& config
     CompositeInputPort::setMaxConcurrentStartedPorts(
         platformCaps.maximumConcurrentStartedPorts);
 
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_platformCaps = platformCaps;
-    m_ports = std::move(ports);
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_platformCaps = platformCaps;
+        m_ports.swap(ports);
+    }
+    // Replaced ports (and preparation worker joins) are released after m_mutex.
 
     return true;
 }
@@ -350,13 +354,53 @@ void CompositeInputManager::handleQueuedUtMessage(
 
     char receivedCommand[128] = {0};
     ut_kvp_getStringField(
-        kvp, "compositeinput.command", receivedCommand, sizeof(receivedCommand));
+        kvp, "compositeinput.command", receivedCommand, sizeof(receivedCommand) - 1);
     LOGF_INFO("%s UT_RX cmd='%s' has_cmd=%d has_connected=%d has_signalStatus=%d",
               kLogPrefix,
               receivedCommand,
               static_cast<int>(ut_kvp_fieldPresent(kvp, "compositeinput.command")),
               static_cast<int>(ut_kvp_fieldPresent(kvp, "compositeinput.params.connected")),
               static_cast<int>(ut_kvp_fieldPresent(kvp, "compositeinput.params.signalStatus")));
+
+    if (std::string(receivedCommand) == "stream_playback")
+    {
+        AvProfilePolicy policy;
+        policy.portExists = [this](std::int32_t id) {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return std::any_of(m_ports.begin(), m_ports.end(),
+                [id](const auto& port) { return port && port->id() == id; });
+        };
+        AvPlaybackProfile profile;
+        std::string error;
+        const bool valid = parseCompositeInputAvProfile(kvp, policy, &profile, &error);
+        ut_kvp_destroyInstance(kvp);
+        if (!valid) {
+            LOGF_WARN("%s playback profile rejected: %s", kLogPrefix, error.c_str());
+            return;
+        }
+        ::rdk::playback::Configuration configuration;
+        if (profile.enabled && !::rdk::playback::compositeConfiguration(
+                profile.identity.port, &configuration, &error)) {
+            LOGF_WARN("%s playback configuration rejected: %s", kLogPrefix, error.c_str());
+            return;
+        }
+        if (profile.enabled && (!configuration.video || (profile.audio && !configuration.audio))) {
+            LOGF_WARN("%s playback configuration rejected: required video/PCM endpoint absent", kLogPrefix);
+            return;
+        }
+        android::sp<CompositeInputPort> target;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            for (const auto& port : m_ports)
+                if (port && port->id() == profile.identity.port) { target = port; break; }
+        }
+        if (target) {
+            const auto revision = target->preparePlayback(std::move(profile));
+            LOGF_INFO("%s source=Composite port=%d requested_revision=%llu preparation_queued",
+                kLogPrefix, target->id(), static_cast<unsigned long long>(revision));
+        }
+        return;
+    }
 
     int32_t portId = 0;
     if (ut_kvp_fieldPresent(kvp, "compositeinput.params.port"))

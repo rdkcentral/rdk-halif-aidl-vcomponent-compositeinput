@@ -35,6 +35,12 @@ namespace
 constexpr const char* kLogPrefix =
     "[VDEVICE_COMPOSITEINPUT]<CompositeInputEventListener>";
 
+bool hasRemoteTransport(const android::sp<ICompositeInputEventListener>& listener)
+{
+    const auto binder = android::IInterface::asBinder(listener);
+    return binder != nullptr && binder->remoteBinder() != nullptr;
+}
+
 /**
  * @brief Round-trip on a listener handle so a queued oneway callback is drained.
  *
@@ -91,7 +97,7 @@ void CompositeInputEventListener::onStateChanged(
                       kLogPrefix,
                       status.toString8().c_str());
         }
-        else
+        else if (hasRemoteTransport(listener))
         {
             queuedListeners.push_back(listener);
         }
@@ -131,7 +137,7 @@ void CompositeInputEventListener::onPropertyChanged(
                       kLogPrefix,
                       status.toString8().c_str());
         }
-        else
+        else if (hasRemoteTransport(listener))
         {
             callbackQueued = true;
         }

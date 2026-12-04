@@ -131,6 +131,7 @@ set(COMPOSITEINPUT_CORE_SOURCES
 
     src/utility/vcomponent_CompositeInputParseConfig.cpp
     src/utility/vcomponent_CompositeInputHelper.cpp
+    src/utility/vcomponent_CompositeInputAvProfile.cpp
     src/controller/vcomponent_CompositeInputUtController.cpp
 )
 
@@ -208,7 +209,10 @@ if(NOT UTCONTROL_LIB)
 endif()
 
 add_library(ut_control SHARED IMPORTED)
-set_target_properties(ut_control PROPERTIES IMPORTED_LOCATION "${UTCONTROL_LIB}")
+set_target_properties(ut_control PROPERTIES
+    IMPORTED_LOCATION "${UTCONTROL_LIB}" IMPORTED_NO_SONAME TRUE)
+
+add_subdirectory(ipc)
 
 # ----------------------
 # Binder / utils / log
@@ -268,6 +272,7 @@ target_link_libraries(compositeinput_core PUBLIC
     utils
     log
     ut_control
+    RdkCompositeInputIpc::rdk_compositeinput_ipc
 )
 
 set_target_properties(compositeinput_core PROPERTIES VERSION 1.0.0 SOVERSION 1)
@@ -356,3 +361,26 @@ install(DIRECTORY ${PROJECT_INCLUDE_DIR}/aidl/
 install(DIRECTORY ${PROJECT_INCLUDE_DIR}/common/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/common
         FILES_MATCHING PATTERN "*.h")
+
+option(COMPOSITEINPUT_BUILD_PLAYBACK_TESTS "Build Composite playback parser tests" OFF)
+if(COMPOSITEINPUT_BUILD_PLAYBACK_TESTS)
+    enable_testing()
+    add_executable(compositeinput_profile_test tests/profile.cpp
+        src/utility/vcomponent_CompositeInputAvProfile.cpp)
+    target_include_directories(compositeinput_profile_test PRIVATE
+        ${PROJECT_INCLUDE_DIR} ${UTFRAMEWORK_INCLUDE_DIR})
+    target_link_libraries(compositeinput_profile_test PRIVATE rdk_compositeinput_ipc ut_control)
+    add_test(NAME compositeinput_profile COMMAND compositeinput_profile_test)
+    add_executable(compositeinput_lifecycle_test tests/lifecycle.cpp)
+    target_link_libraries(compositeinput_lifecycle_test PRIVATE compositeinput_core)
+    foreach(suite accounting gating death)
+        add_test(NAME compositeinput_lifecycle_${suite}
+            COMMAND compositeinput_lifecycle_test ${suite})
+        set_tests_properties(compositeinput_lifecycle_${suite} PROPERTIES TIMEOUT 20)
+        if(NOT USE_SYSROOT)
+            get_filename_component(COMPOSITEINPUT_BINDER_RUNTIME_DIR "${BINDER_LIB}" DIRECTORY)
+            set_tests_properties(compositeinput_lifecycle_${suite} PROPERTIES
+                ENVIRONMENT "LD_LIBRARY_PATH=${COMPOSITEINPUT_BINDER_RUNTIME_DIR}:$ENV{LD_LIBRARY_PATH}")
+        endif()
+    endforeach()
+endif()

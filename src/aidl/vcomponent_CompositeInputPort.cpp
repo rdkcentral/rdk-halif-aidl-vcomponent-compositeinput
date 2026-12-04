@@ -28,8 +28,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 #include <binder/IInterface.h>
@@ -203,6 +205,8 @@ void CompositeInputPort::setMaxConcurrentStartedPorts(int32_t maxStartedPorts)
 CompositeInputPort::CompositeInputPort(int32_t portId)
     : m_portId(portId)
     , m_state(State::CLOSED)
+    , m_preparation(::rdk::playback::compositeAssetRoot(),
+        [](const std::string& result) { LOGF_INFO("Composite playback %s", result.c_str()); })
 {
     m_cachedStatus.portId = m_portId;
     m_cachedStatus.connected = false;
@@ -228,6 +232,49 @@ CompositeInputPort::CompositeInputPort(int32_t portId)
         static_cast<int32_t>(PortProperty::METRIC_LAST_RESET_TIMESTAMP), makeInt64(0));
 
     LOGF_INFO("%s constructed port=%d state=CLOSED", kLogPrefix, m_portId);
+}
+
+CompositeInputPort::~CompositeInputPort()
+{
+    std::unique_ptr<::rdk::playback::ProducerRun> retiring;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_playback) m_playback->setEligible(false);
+        retiring = std::move(m_playback);
+        releaseStartedSlotLocked();
+    }
+    // Request/flush/join outside the state lock, including service shutdown.
+    retiring.reset();
+}
+
+void CompositeInputPort::releaseStartedSlotLocked()
+{
+    if (!m_startedSlotOwned) return;
+    std::lock_guard<std::mutex> global(g_startedMutex);
+    --g_startedPorts;
+    m_startedSlotOwned = false;
+}
+
+void CompositeInputPort::updatePlaybackEligibilityLocked()
+{
+    bool eligible = m_playback && m_state == State::STARTED &&
+        m_cachedStatus.connected && m_cachedStatus.signalStatus == SignalStatus::STABLE &&
+        m_cachedStatus.detectedResolution.has_value();
+    if (eligible)
+    {
+        const auto& mode = *m_cachedStatus.detectedResolution;
+        const auto& video = *m_playback->prepared().profile.video;
+        eligible = !mode.interlaced && mode.pixelWidth == static_cast<int32_t>(video.width) &&
+            mode.pixelHeight == static_cast<int32_t>(video.height) &&
+            std::isfinite(mode.frameRateInHz) &&
+            std::abs(static_cast<double>(mode.frameRateInHz) -
+                     static_cast<double>(video.fpsNumerator) / video.fpsDenominator) <= 0.01;
+    }
+    if (m_playback) m_playback->setEligible(eligible);
+    if (eligible != m_mediaEligible)
+        LOGF_INFO("Composite playback port=%d epoch=%llu eligible=%d",
+            m_portId, static_cast<unsigned long long>(m_sessionEpoch), int(eligible));
+    m_mediaEligible = eligible;
 }
 
 void CompositeInputPort::setPortInfo(const std::string& name, const std::string& description)
@@ -300,6 +347,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
                 m_cachedStatus.detectedResolution = std::nullopt;
             }
 
+            updatePlaybackEligibilityLocked();
             controllerListener = m_controllerListener;
         }
 
@@ -360,6 +408,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
                 m_cachedStatus.detectedResolution = std::nullopt;
             }
 
+            updatePlaybackEligibilityLocked();
             controllerListener = m_controllerListener;
             signalEventListeners = m_eventListeners;
             publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -447,6 +496,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
             m_cachedStatus.detectedResolution = resolution;
             m_cachedStatus.signalStatus = SignalStatus::STABLE;
 
+            updatePlaybackEligibilityLocked();
             controllerListener = m_controllerListener;
 
             const bool publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -481,6 +531,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_cachedStatus.detectedResolution = std::nullopt;
+        updatePlaybackEligibilityLocked();
         return;
     }
 
@@ -805,7 +856,7 @@ android::binder::Status CompositeInputPort::open(
     std::uint64_t sessionEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_state != State::CLOSED)
+        if (m_lifecycleBusy || m_state != State::CLOSED)
         {
             LOGF_WARN("%s open port=%d rejected: state=%d is not CLOSED",
                       kLogPrefix,
@@ -815,6 +866,7 @@ android::binder::Status CompositeInputPort::open(
                 android::binder::Status::EX_ILLEGAL_STATE);
         }
 
+        m_lifecycleBusy = true;
         eventListeners = setStateLocked(State::OPENING, &oldState);
         m_controllerListener = listener;
         // Capture the cached hardware state while locked; all binder callbacks
@@ -862,6 +914,7 @@ android::binder::Status CompositeInputPort::open(
             State rolledBackFrom;
             (void)setStateLocked(State::CLOSED, &rolledBackFrom);
             resetSessionStateLocked();
+            m_lifecycleBusy = false;
         }
 
         *_aidl_return = nullptr;
@@ -919,7 +972,7 @@ android::binder::Status CompositeInputPort::close(
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_state != State::READY)
+        if (m_lifecycleBusy || m_state != State::READY)
         {
             LOGF_WARN("%s close port=%d rejected: state=%d is not READY",
                       kLogPrefix,
@@ -938,6 +991,7 @@ android::binder::Status CompositeInputPort::close(
             return android::binder::Status::ok();
         }
 
+        m_lifecycleBusy = true;
         eventListeners = setStateLocked(State::CLOSING, &oldState);
     }
     LOGF_INFO("%s close port=%d state %d -> CLOSING",
@@ -990,6 +1044,7 @@ android::binder::Status CompositeInputPort::close(
     CompositeInputEventListener::onStateChanged(
         eventListeners, oldState, State::CLOSED);
 
+    runPendingDeathCleanupIfNeeded();
     *_aidl_return = true;
     return android::binder::Status::ok();
 }
@@ -1068,29 +1123,15 @@ android::binder::Status CompositeInputPort::startFromController()
 {
     LOGF_INFO("%s start entry port=%d", kLogPrefix, m_portId);
 
-    {
-        std::lock_guard<std::mutex> g(g_startedMutex);
-        if (g_startedPorts >= g_maxStartedPorts)
-        {
-            LOGF_WARN("%s start port=%d rejected: started=%d max=%d",
-                      kLogPrefix,
-                      m_portId,
-                      static_cast<int>(g_startedPorts),
-                      static_cast<int>(g_maxStartedPorts));
-            return android::binder::Status::fromExceptionCode(
-                android::binder::Status::EX_ILLEGAL_STATE);
-        }
-        g_startedPorts++;
-    }
-
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
+    std::shared_ptr<const ::rdk::playback::Prepared> prepared;
+    bool requested = false;
+    std::uint64_t sessionEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_state != State::READY)
+        if (m_lifecycleBusy || m_state != State::READY)
         {
-            std::lock_guard<std::mutex> g(g_startedMutex);
-            if (g_startedPorts > 0) g_startedPorts--;
             LOGF_WARN("%s start port=%d rejected: state=%d is not READY",
                       kLogPrefix,
                       m_portId,
@@ -1099,6 +1140,17 @@ android::binder::Status CompositeInputPort::startFromController()
                 android::binder::Status::EX_ILLEGAL_STATE);
         }
 
+        {
+            std::lock_guard<std::mutex> global(g_startedMutex);
+            if (g_startedPorts >= g_maxStartedPorts)
+                return android::binder::Status::fromExceptionCode(
+                    android::binder::Status::EX_ILLEGAL_STATE);
+            ++g_startedPorts;
+            m_startedSlotOwned = true;
+        }
+        prepared = m_preparation.snapshot(&requested);
+        sessionEpoch = m_sessionEpoch;
+        m_lifecycleBusy = true;
         eventListeners = setStateLocked(State::STARTING, &oldState);
     }
     LOGF_INFO("%s start port=%d state %d -> STARTING",
@@ -1124,9 +1176,62 @@ android::binder::Status CompositeInputPort::startFromController()
     CompositeInputControllerListener::onSignalStatusChanged(
         controllerListener, signalStatus);
 
+    std::unique_ptr<::rdk::playback::ProducerRun> playback;
+    try
+    {
+        if (requested)
+        {
+            if (!prepared)
+                throw std::runtime_error("enabled Composite playback has no prepared revision");
+            ::rdk::playback::Configuration configuration;
+            std::string error;
+            if (!::rdk::playback::compositeConfiguration(m_portId, &configuration, &error))
+                throw std::runtime_error(error);
+            playback = std::make_unique<::rdk::playback::ProducerRun>(
+                prepared, std::move(configuration));
+            LOGF_INFO("Composite playback start port=%d epoch=%llu revision=%llu",
+                m_portId, static_cast<unsigned long long>(sessionEpoch),
+                static_cast<unsigned long long>(prepared->revision));
+        }
+    }
+    catch (const std::exception& error)
+    {
+        // The temporary run (including partially created workers) is destroyed
+        // before acquiring m_mutex. No asset/IPC I/O or joins under that lock.
+        playback.reset();
+        LOGF_ERROR("Composite playback start failed port=%d reason=%s", m_portId, error.what());
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            releaseStartedSlotLocked();
+            eventListeners = setStateLocked(State::READY, &oldState);
+        }
+        CompositeInputEventListener::onStateChanged(eventListeners, oldState, State::READY);
+        runPendingDeathCleanupIfNeeded();
+        return android::binder::Status::fromExceptionCode(
+            android::binder::Status::EX_ILLEGAL_STATE);
+    }
+
+    bool installed = false;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        eventListeners = setStateLocked(State::STARTED, &oldState);
+        if (m_sessionEpoch == sessionEpoch && m_state == State::STARTING)
+        {
+            m_playback = std::move(playback);
+            eventListeners = setStateLocked(State::STARTED, &oldState);
+            updatePlaybackEligibilityLocked();
+            installed = true;
+        }
+        else
+        {
+            releaseStartedSlotLocked();
+        }
+    }
+    playback.reset();
+    if (!installed)
+    {
+        runPendingDeathCleanupIfNeeded();
+        return android::binder::Status::fromExceptionCode(
+            android::binder::Status::EX_ILLEGAL_STATE);
     }
     LOGF_INFO("%s start port=%d state %d -> STARTED",
               kLogPrefix,
@@ -1179,9 +1284,10 @@ android::binder::Status CompositeInputPort::stopFromController()
 
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
+    std::unique_ptr<::rdk::playback::ProducerRun> retiring;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        if (m_state != State::STARTED)
+        if (m_lifecycleBusy || m_state != State::STARTED)
         {
             LOGF_WARN("%s stop port=%d rejected: state=%d is not STARTED",
                       kLogPrefix,
@@ -1191,7 +1297,10 @@ android::binder::Status CompositeInputPort::stopFromController()
                 android::binder::Status::EX_ILLEGAL_STATE);
         }
 
+        m_lifecycleBusy = true;
         eventListeners = setStateLocked(State::STOPPING, &oldState);
+        updatePlaybackEligibilityLocked();
+        retiring = std::move(m_playback);
     }
     LOGF_INFO("%s stop port=%d state %d -> STOPPING",
               kLogPrefix,
@@ -1200,8 +1309,10 @@ android::binder::Status CompositeInputPort::stopFromController()
     CompositeInputEventListener::onStateChanged(
         eventListeners, oldState, State::STOPPING);
 
+    retiring.reset();
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        releaseStartedSlotLocked();
         eventListeners = setStateLocked(State::READY, &oldState);
     }
     LOGF_INFO("%s stop port=%d state %d -> READY",
@@ -1210,14 +1321,6 @@ android::binder::Status CompositeInputPort::stopFromController()
               static_cast<int>(oldState));
     CompositeInputEventListener::onStateChanged(
         eventListeners, oldState, State::READY);
-
-    {
-        std::lock_guard<std::mutex> g(g_startedMutex);
-        if (g_startedPorts > 0)
-        {
-            g_startedPorts--;
-        }
-    }
 
     // A death notification that arrived mid-stop was deferred; the graceful stop
     // has already released the started-port slot, so the cleanup below only has
@@ -1603,6 +1706,7 @@ void CompositeInputPort::resetHardwareBaselineForBoot()
     m_cachedStatus.connected = false;
     m_cachedStatus.signalStatus = SignalStatus::NO_SIGNAL;
     m_cachedStatus.detectedResolution = std::nullopt;
+    updatePlaybackEligibilityLocked();
 
     if (supportsPropertyLocked(PortProperty::SIGNAL_STRENGTH))
     {
@@ -1656,6 +1760,7 @@ void CompositeInputPort::runPendingDeathCleanupIfNeeded()
     std::uint64_t sessionEpoch = 0;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_lifecycleBusy = false;
         if (!m_deathCleanupPending)
         {
             return;
@@ -1683,6 +1788,7 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
     State oldState = State::CLOSED;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
     bool stopObserved = false;
+    std::unique_ptr<::rdk::playback::ProducerRun> retiring;
 
     // Implicit stop() stage. The transition is decided under the mutex so that
     // exactly one path can observe STARTED -> STOPPING.
@@ -1706,7 +1812,7 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
             return;
         }
 
-        if (m_state == State::OPENING || m_state == State::STARTING ||
+        if (m_lifecycleBusy || m_state == State::OPENING || m_state == State::STARTING ||
             m_state == State::STOPPING || m_state == State::CLOSING)
         {
             // A lifecycle transition is in flight on another thread. Closing the
@@ -1721,9 +1827,12 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
             return;
         }
 
+        m_lifecycleBusy = true;
         if (m_state == State::STARTED)
         {
             eventListeners = setStateLocked(State::STOPPING, &oldState);
+            updatePlaybackEligibilityLocked();
+            retiring = std::move(m_playback);
             stopObserved = true;
         }
     }
@@ -1737,8 +1846,10 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
         CompositeInputEventListener::onStateChanged(
             eventListeners, oldState, State::STOPPING);
 
+        retiring.reset();
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            releaseStartedSlotLocked();
             eventListeners = setStateLocked(State::READY, &oldState);
         }
         LOGF_INFO("%s death cleanup port=%d state %d -> READY",
@@ -1748,17 +1859,6 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
         CompositeInputEventListener::onStateChanged(
             eventListeners, oldState, State::READY);
 
-        // Mirror the accounting of stopFromController(). The release is gated on
-        // this path having observed the STARTED -> STOPPING transition itself,
-        // which makes it exactly-once when a graceful stop() and this cleanup
-        // race each other: the loser never sees STARTED and skips this stage.
-        {
-            std::lock_guard<std::mutex> g(g_startedMutex);
-            if (g_startedPorts > 0)
-            {
-                g_startedPorts--;
-            }
-        }
     }
 
     // Implicit close() stage.
@@ -1817,6 +1917,10 @@ void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
     CompositeInputEventListener::onStateChanged(
         eventListeners, oldState, State::CLOSED);
 
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_lifecycleBusy = false;
+    }
     LOGF_WARN("%s death cleanup port=%d complete: port is reusable", kLogPrefix, m_portId);
 }
 

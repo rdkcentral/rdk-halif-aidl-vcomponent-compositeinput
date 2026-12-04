@@ -49,6 +49,8 @@
 
 #include <ut_kvp_profile.h> // for ut_kvp_instance_t
 
+#include <rdk/compositeinput_ipc/playback.h>
+#include <rdk/compositeinput_ipc/producer.h>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -90,6 +92,7 @@ public:
      * @param[in] portId HFP-declared port identifier.
      */
     explicit CompositeInputPort(int32_t portId);
+    ~CompositeInputPort() override;
 
     // PUBLIC_INTERFACE
     /**
@@ -189,6 +192,14 @@ public:
      * @param kvp Parsed KVP instance for one UT control-plane message.
      */
     void handleUTControlPlaneMessage(ut_kvp_instance_t* kvp);
+
+    // Internal preparation only; these are not AIDL methods and do not change signal/lifecycle.
+    std::uint64_t preparePlayback(::rdk::playback::Profile profile) {
+        return m_preparation.submit(std::move(profile));
+    }
+    std::shared_ptr<const ::rdk::playback::Prepared> preparedPlayback(bool* requested = nullptr) const {
+        return m_preparation.snapshot(requested);
+    }
 
     // PUBLIC_INTERFACE
     /**
@@ -391,6 +402,13 @@ private:
      */
     void runPendingDeathCleanupIfNeeded();
 
+    // Lock order: m_mutex -> g_startedMutex. Neither lock is held across
+    // callbacks, construction, IPC, or joins. Transitions reject re-entry while
+    // m_lifecycleBusy; death is deferred until the complete callback sequence.
+    void releaseStartedSlotLocked();
+    void updatePlaybackEligibilityLocked();
+    friend struct CompositeInputPortTestAccess;
+
     static bool isValidPortProperty(PortProperty property);
     bool supportsProperty(PortProperty property) const;
     bool supportsPropertyLocked(PortProperty property) const;
@@ -454,6 +472,14 @@ private:
     int64_t m_lastSignalLockTimeMs{0};
     int64_t m_signalDrops{0};
     int64_t m_signalLockCount{0};
+
+    bool m_lifecycleBusy{false};
+    bool m_startedSlotOwned{false};
+    bool m_mediaEligible{false};
+    std::unique_ptr<::rdk::playback::ProducerRun> m_playback;
+
+    // Last member: worker joins before other members die, without holding m_mutex.
+    ::rdk::playback::Store m_preparation;
 };
 
 } // namespace com::rdk::hal::compositeinput

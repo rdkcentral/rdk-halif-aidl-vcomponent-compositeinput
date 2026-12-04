@@ -54,6 +54,8 @@ const ut_control_keyStringMapping_t compositeInputUtControllerMapTable[] =
      static_cast<int32_t>(CompositeInputUtCommand::SET_PROPERTY)},
     {const_cast<char*>("clear_video_mode"),
      static_cast<int32_t>(CompositeInputUtCommand::CLEAR_VIDEO_MODE)},
+    {const_cast<char*>("stream_playback"),
+     static_cast<int32_t>(CompositeInputUtCommand::STREAM_PLAYBACK)},
 
     // camelCase spellings kept for backward compatibility with existing hosts.
     {const_cast<char*>("setConnection"),
