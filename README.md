@@ -50,7 +50,7 @@ Example:
 
 ```bash
 export UT_CORE_VERSION=5.1.0
-export RDK_HALIF_AIDL_VERSION=0.22.0
+export RDK_HALIF_AIDL_VERSION=0.23.0
 ```
 
 ### Build command (Target Linux)
