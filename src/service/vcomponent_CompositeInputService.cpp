@@ -169,7 +169,7 @@ int main(int argc, char** argv)
     using com::rdk::hal::compositeinput::CompositeInputManager;
 
     LOGF_INFO("%s ===============================", kLogPrefix);
-    LOGF_INFO("%s CompositeInput Service 0.1.0.0.", kLogPrefix);
+    LOGF_INFO("%s CompositeInput Service 0.2.0.0.", kLogPrefix);
     LOGF_INFO("%s ===============================", kLogPrefix);
 
     std::string hfpPath;
