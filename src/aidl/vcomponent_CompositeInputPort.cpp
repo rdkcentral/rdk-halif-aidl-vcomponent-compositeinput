@@ -672,11 +672,11 @@ android::binder::Status CompositeInputPort::getStatus(PortStatus* _aidl_return)
 
     PortStatus status = m_cachedStatus;
 
-    // Pre-start baseline: before STARTING/STARTED the port reports a clean
-    // "not connected / no signal" status regardless of early UT updates.
+    // Connection describes the physical source, independently of presentation.
+    // Preserve it so polling agrees with the connection callback during open().
+    // Keep the pre-start signal/presentation baseline unchanged.
     if (m_state != State::STARTING && m_state != State::STARTED)
     {
-        status.connected = false;
         status.signalStatus = SignalStatus::NO_SIGNAL;
         status.detectedResolution = std::nullopt;
         status.active = false;

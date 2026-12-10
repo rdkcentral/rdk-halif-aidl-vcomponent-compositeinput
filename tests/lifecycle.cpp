@@ -109,6 +109,19 @@ void accounting() {
 }
 void gating() {
     Temp t; environment(t, 12); PortFixture p(12);
+    PortStatus readyStatus;
+    CHECK(p.state() == State::READY);
+    CHECK(p.p->getStatus(&readyStatus).isOk() && !readyStatus.connected);
+    ut(*p.p, "connection_status", "connected: true");
+    ut(*p.p, "signal_status", "signalStatus: STABLE");
+    mode(*p.p);
+    // PlaneControl checks connection after open(), before it calls start().
+    CHECK(p.p->getStatus(&readyStatus).isOk() && readyStatus.connected);
+    CHECK(!readyStatus.active && readyStatus.signalStatus == SignalStatus::NO_SIGNAL);
+    CHECK(!readyStatus.detectedResolution);
+    ut(*p.p, "connection_status", "connected: false");
+    CHECK(p.p->getStatus(&readyStatus).isOk() && !readyStatus.connected);
+    ut(*p.p, "signal_status", "signalStatus: NO_SIGNAL");
     auto profile1 = profile(t, 12, false);
     const auto revision1 = p.p->preparePlayback(profile1); Access::idle(*p.p);
     CHECK(p.controller->start().isOk() && !Access::eligible(*p.p));
@@ -148,6 +161,9 @@ void gating() {
     CHECK(Access::activeRevision(*p.p) == revision1 && Access::eligible(*p.p));
     auto stopping = std::async(std::launch::async, [&] { return p.controller->stop().isOk(); });
     retired(*video); CHECK(stopping.get());
+    CHECK(p.state() == State::READY);
+    CHECK(p.p->getStatus(&readyStatus).isOk() && readyStatus.connected);
+    CHECK(!readyStatus.active);
     CHECK(p.controller->start().isOk()); // Disabled => original control-only behavior.
     CHECK(!std::filesystem::exists(t.root + "/video.sock"));
     CHECK(p.controller->stop().isOk()); p.close();
