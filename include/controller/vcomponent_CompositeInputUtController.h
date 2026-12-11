@@ -85,6 +85,7 @@ enum class CompositeInputUtCommand : std::int32_t
     VIDEO_MODE        = 2, /**< Report a detected video mode on a started port. */
     SET_PROPERTY      = 3, /**< Seed a port property value. */
     CLEAR_VIDEO_MODE  = 4, /**< Drop the cached detected video mode. */
+    STREAM_PLAYBACK   = 5, /**< Prepare immutable assets for a subsequent start. */
     UNKNOWN           = -1 /**< Unrecognised command token. */
 };
 
