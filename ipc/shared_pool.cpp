@@ -73,7 +73,7 @@ void checkDescription(const PoolDescription& p, std::uint64_t maxBytes)
         throw std::invalid_argument("unsupported ABI, layout or pool memory limit");
 }
 
-UniqueFd allocate(const char* name, std::uint64_t bytes)
+UniqueFd allocate(const char* name, std::uint64_t bytes, int seals = SizeSeals)
 {
     UniqueFd fd(
         static_cast<int>(::syscall(SYS_memfd_create, name, MFD_CLOEXEC | MFD_ALLOW_SEALING)));
@@ -81,7 +81,7 @@ UniqueFd allocate(const char* name, std::uint64_t bytes)
         detail::fail("memfd_create");
     if (::ftruncate(fd.get(), static_cast<off_t>(bytes)) < 0)
         detail::fail("ftruncate memfd");
-    if (::fcntl(fd.get(), F_ADD_SEALS, SizeSeals) < 0)
+    if (::fcntl(fd.get(), F_ADD_SEALS, seals) < 0)
         detail::fail("F_ADD_SEALS");
     return fd;
 }
@@ -98,7 +98,8 @@ void validateFd(int fd, std::uint64_t bytes, int access)
     if (!S_ISREG(info.st_mode) || info.st_size < 0 ||
         static_cast<std::uint64_t>(info.st_size) != bytes || mode < 0 ||
         (mode & O_ACCMODE) != access || seals < 0 || (seals & SizeSeals) != SizeSeals ||
-        (seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)))
+        (seals & F_SEAL_WRITE) ||
+        ((seals & F_SEAL_FUTURE_WRITE) != (access == O_RDONLY ? F_SEAL_FUTURE_WRITE : 0)))
         throw std::invalid_argument("pool fd has wrong type, access, size or seals");
 }
 
@@ -302,7 +303,8 @@ SharedPool SharedPool::create(std::uint64_t generation, std::uint64_t id, std::u
     checkDescription(impl->description, maxBytes);
     impl->producer = true;
     impl->lockTimeout = lockTimeout;
-    impl->payload = allocate("rdk-ipc-payload", impl->description.payloadBytes);
+    impl->payload = allocate("rdk-ipc-payload", impl->description.payloadBytes,
+                             SizeSeals & ~F_SEAL_SEAL);
     impl->control = allocate("rdk-ipc-control", sizeof(Control));
     // dup() is not sufficient: it would preserve O_RDWR.
     const auto path = "/proc/self/fd/" + std::to_string(impl->payload.get());
@@ -312,6 +314,10 @@ SharedPool SharedPool::create(std::uint64_t generation, std::uint64_t id, std::u
     impl->mapping =
         mapFd(impl->payload.get(), static_cast<std::size_t>(impl->description.payloadBytes),
               PROT_READ | PROT_WRITE);
+    // Preserve only the producer's existing writable mapping. Reopening the
+    // exported read-only fd must not allow writes or new writable mappings.
+    if (::fcntl(impl->payload.get(), F_ADD_SEALS, F_SEAL_FUTURE_WRITE | F_SEAL_SEAL) < 0)
+        detail::fail("F_ADD_SEALS payload write protection");
     impl->page =
         new (mapFd(impl->control.get(), sizeof(Control), PROT_READ | PROT_WRITE)) Control{};
     auto& page = *impl->page;

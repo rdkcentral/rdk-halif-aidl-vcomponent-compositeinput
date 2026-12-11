@@ -16,14 +16,46 @@ using namespace compositeinput_ipc;
 using Clock = std::chrono::steady_clock;
 constexpr Timeout ioTimeout{20}, handshakeTimeout{250}, flushTimeout{250}, peerLease{1000};
 constexpr std::uint32_t slots = 3;
+constexpr std::uint64_t nanosecondsPerSecond =
+    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::seconds{1}).count();
 
-// Quotient/remainder arithmetic with a wide intermediate prevents cumulative
+// Exact integer arithmetic prevents cumulative
 // cadence or modular asset-offset overflow, even for long-running sessions.
 std::uint64_t scaled(std::uint64_t value, std::uint64_t numerator, std::uint64_t denominator) {
+#if defined(__SIZEOF_INT128__)
     __extension__ using Wide = unsigned __int128;
     const Wide result = Wide(value) * numerator / denominator;
     if (result > UINT64_MAX) throw std::overflow_error("Composite media timeline exhausted");
     return static_cast<std::uint64_t>(result);
+#else
+    const auto whole = numerator / denominator;
+    const auto fraction = numerator % denominator;
+    std::uint64_t result = 0, remainder = 0;
+    const auto add = [&](std::uint64_t amount) {
+        if (amount > UINT64_MAX - result)
+            throw std::overflow_error("Composite media timeline exhausted");
+        result += amount;
+    };
+    // Both operands are below denominator; subtract before adding to avoid overflow.
+    const auto addRemainder = [&](std::uint64_t amount) {
+        if (remainder >= denominator - amount) {
+            remainder -= denominator - amount;
+            add(1);
+        } else {
+            remainder += amount;
+        }
+    };
+    // Long multiplication/division, retaining only the quotient and remainder.
+    for (unsigned bit = 64; bit-- > 0;) {
+        add(result);
+        addRemainder(remainder);
+        if ((value >> bit) & 1) {
+            add(whole);
+            addRemainder(fraction);
+        }
+    }
+    return result;
+#endif
 }
 std::uint64_t nowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -46,6 +78,13 @@ struct Timeline {
     Snapshot snapshot() {
         std::lock_guard<std::mutex> lock(mutex);
         return {eligible, epoch, origin, nowNs()};
+    }
+    template <typename Publish>
+    bool publishIfCurrent(std::uint64_t expectedEpoch, Publish&& publish) {
+        // The worker holds only this timeline lock during IPC, never the port
+        // mutex. set() waits for an in-flight commit before invalidating it.
+        std::lock_guard<std::mutex> lock(mutex);
+        return eligible && epoch == expectedEpoch && publish();
     }
 };
 
@@ -173,22 +212,25 @@ struct Worker {
                 if (time.eligible && session.active()) {
                     const bool audio = media == MediaKind::Audio;
                     const auto numerator = audio ? format.sampleRate : format.fpsNumerator;
-                    const auto denominator = 1000000000ULL *
+                    const auto denominator = nanosecondsPerSecond *
                         (audio ? format.blockFrames : format.fpsDenominator);
                     const auto unit = scaled(time.now - time.origin, numerator, denominator);
                     if ((!haveLastUnit || unit > lastUnit) && copyUnit(bytes, unit)) {
                         const auto begin = scaled(unit, denominator, numerator);
                         const auto end = scaled(unit + 1, denominator, numerator);
-                        // Copying can be slow; never publish a staged unit after
-                        // its eligibility epoch has changed. pump/publish also
-                        // reconcile source generation before touching a pool.
+                        // Refresh the worker-owned StatusSource before entering
+                        // the gate; invalidation and the complete publication
+                        // commit must not interleave after the final epoch check.
                         const auto current = reconcile();
                         if (current.eligible && current.epoch == time.epoch && !stopping) {
                             const bool gap = !haveLastUnit || unit != lastUnit + 1;
                             if (begin > UINT64_MAX - time.origin)
                                 throw std::overflow_error("Composite PTS exhausted");
-                            if (session.publish(bytes, time.origin + begin, end - begin,
-                                audio ? format.blockFrames : 0, gap ? 1 : 0, ioTimeout)) {
+                            if (timeline->publishIfCurrent(time.epoch, [&] {
+                                return !stopping && session.publish(bytes, time.origin + begin,
+                                    end - begin, audio ? format.blockFrames : 0,
+                                    gap ? 1 : 0, ioTimeout);
+                            })) {
                                 if (haveLastUnit && gap) skipped += unit - lastUnit - 1;
                                 lastUnit = unit; haveLastUnit = true; ++published;
                             }
