@@ -39,6 +39,21 @@ set(UTCONTROL_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/ut-core/include")
 set(UTFRAMEWORK_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/ut-core/framework/ut-control/include")
 set(GTEST_INCLUDE_DIR "${PROJECT_SOURCE_DIR}/ut-core/framework/gtest/linux/googletest-1.15.2/googletest/include")
 
+# PANEL_PATH is an optional installation prefix exported by the caller.
+find_path(PANEL_METADATA_INCLUDE_DIR
+    NAMES ipc/PanelMetadataPublisher.h
+    HINTS ENV PANEL_PATH
+    PATH_SUFFIXES include)
+find_library(PANEL_METADATA_LIBRARY
+    NAMES panel_metadata_client
+    HINTS ENV PANEL_PATH
+    PATH_SUFFIXES lib lib64)
+if(NOT PANEL_METADATA_INCLUDE_DIR OR NOT PANEL_METADATA_LIBRARY)
+    message(FATAL_ERROR
+        "Install the Panel metadata client, export PANEL_PATH to its "
+        "installation prefix, or set PANEL_METADATA_INCLUDE_DIR and PANEL_METADATA_LIBRARY")
+endif()
+
 # ----------------------
 # Common include validation
 # ----------------------
@@ -249,6 +264,7 @@ add_library(compositeinput_core SHARED ${COMPOSITEINPUT_CORE_SOURCES})
 
 target_include_directories(compositeinput_core PUBLIC
     ${PROJECT_INCLUDE_DIR}
+    ${PANEL_METADATA_INCLUDE_DIR}
     ${AIDL_INCLUDE_DIR}
     ${UTCONTROL_INCLUDE_DIR}
     ${UTFRAMEWORK_INCLUDE_DIR}
@@ -263,6 +279,7 @@ target_include_directories(compositeinput_core PRIVATE
 
 target_link_libraries(compositeinput_core PUBLIC
     compositeinput_hal
+    ${PANEL_METADATA_LIBRARY}
     common_aidl
     binder
     utils

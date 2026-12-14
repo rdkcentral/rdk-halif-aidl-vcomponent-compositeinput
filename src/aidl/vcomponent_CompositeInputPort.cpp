@@ -28,8 +28,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <string>
 
 #include <binder/IInterface.h>
@@ -72,6 +75,23 @@ constexpr const char* kHeightKey = "compositeinput.params.height";
 constexpr const char* kIsInterlacedKey = "compositeinput.params.isInterlaced";
 constexpr const char* kFrameRateKey = "compositeinput.params.frameRate";
 constexpr const char* kFpsKey = "compositeinput.params.fps";
+
+// Panel grants one connection per role, shared by all composite ports.
+std::shared_ptr<::vcomponent::ipc::PanelMetadataPublisher> panelPublisher()
+{
+    static std::mutex mutex;
+    static std::weak_ptr<::vcomponent::ipc::PanelMetadataPublisher> shared;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto publisher = shared.lock();
+    if (!publisher)
+    {
+        publisher = std::make_shared<::vcomponent::ipc::PanelMetadataPublisher>();
+        if (!publisher->start(::vcomponent::ipc::SourceRole::COMPOSITE))
+            return {};
+        shared = publisher;
+    }
+    return publisher;
+}
 
 /**
  * @brief Return the first key of @p candidates that is present in @p kvp.
@@ -202,6 +222,7 @@ void CompositeInputPort::setMaxConcurrentStartedPorts(int32_t maxStartedPorts)
 
 CompositeInputPort::CompositeInputPort(int32_t portId)
     : m_portId(portId)
+    , m_panelPublisher(panelPublisher())
     , m_state(State::CLOSED)
 {
     m_cachedStatus.portId = m_portId;
@@ -228,6 +249,45 @@ CompositeInputPort::CompositeInputPort(int32_t portId)
         static_cast<int32_t>(PortProperty::METRIC_LAST_RESET_TIMESTAMP), makeInt64(0));
 
     LOGF_INFO("%s constructed port=%d state=CLOSED", kLogPrefix, m_portId);
+}
+
+CompositeInputPort::~CompositeInputPort()
+{
+    if (m_panelPublisher && m_portId >= 0)
+        m_panelPublisher->invalidate(static_cast<uint32_t>(m_portId));
+}
+
+void CompositeInputPort::updatePanelMetadataLocked()
+{
+    if (!m_panelPublisher)
+    {
+        LOGF_WARN("%s Panel metadata publisher unavailable port=%d", kLogPrefix, m_portId);
+        return;
+    }
+    const auto port = static_cast<uint32_t>(m_portId);
+    ::vcomponent::ipc::VideoMetadata metadata{};
+    bool valid = m_state == State::STARTED && m_cachedStatus.connected &&
+        m_cachedStatus.signalStatus == SignalStatus::STABLE &&
+        m_cachedStatus.detectedResolution.has_value();
+    if (valid)
+    {
+        const auto& mode = *m_cachedStatus.detectedResolution;
+        const double scaledRate = static_cast<double>(mode.frameRateInHz) * 1000.0;
+        valid = mode.pixelWidth > 0 && mode.pixelHeight > 0 &&
+            std::isfinite(scaledRate) && scaledRate >= 0.5 &&
+            scaledRate <= std::numeric_limits<int32_t>::max();
+        if (valid)
+        {
+            const auto rate = static_cast<int32_t>(std::llround(scaledRate));
+            const auto divisor = std::gcd(rate, int32_t{1000});
+            metadata = {mode.pixelWidth, mode.pixelHeight, rate / divisor,
+                        1000 / divisor, 1}; // HAL DynamicRange::SDR
+        }
+    }
+    const bool accepted = valid ? m_panelPublisher->publish(port, metadata) :
+                                  m_panelPublisher->invalidate(port);
+    if (!accepted)
+        LOGF_WARN("%s Panel metadata rejected port=%d", kLogPrefix, m_portId);
 }
 
 void CompositeInputPort::setPortInfo(const std::string& name, const std::string& description)
@@ -300,6 +360,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
                 m_cachedStatus.detectedResolution = std::nullopt;
             }
 
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
         }
 
@@ -360,6 +421,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
                 m_cachedStatus.detectedResolution = std::nullopt;
             }
 
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
             signalEventListeners = m_eventListeners;
             publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -447,6 +509,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
             m_cachedStatus.detectedResolution = resolution;
             m_cachedStatus.signalStatus = SignalStatus::STABLE;
 
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
 
             const bool publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -481,6 +544,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_cachedStatus.detectedResolution = std::nullopt;
+        updatePanelMetadataLocked();
         return;
     }
 
@@ -1603,6 +1667,7 @@ void CompositeInputPort::resetHardwareBaselineForBoot()
     m_cachedStatus.connected = false;
     m_cachedStatus.signalStatus = SignalStatus::NO_SIGNAL;
     m_cachedStatus.detectedResolution = std::nullopt;
+    updatePanelMetadataLocked();
 
     if (supportsPropertyLocked(PortProperty::SIGNAL_STRENGTH))
     {
@@ -1633,6 +1698,7 @@ CompositeInputPort::setStateLocked(State nextState, State* oldState)
 
     m_state = nextState;
     m_cachedStatus.active = (nextState == State::STARTED);
+    updatePanelMetadataLocked();
     return m_eventListeners;
 }
 

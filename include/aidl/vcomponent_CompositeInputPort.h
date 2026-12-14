@@ -49,6 +49,8 @@
 
 #include <ut_kvp_profile.h> // for ut_kvp_instance_t
 
+#include <ipc/PanelMetadataPublisher.h>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -90,6 +92,8 @@ public:
      * @param[in] portId HFP-declared port identifier.
      */
     explicit CompositeInputPort(int32_t portId);
+
+    ~CompositeInputPort() override;
 
     // PUBLIC_INTERFACE
     /**
@@ -391,6 +395,9 @@ private:
      */
     void runPendingDeathCleanupIfNeeded();
 
+    // Caller holds m_mutex. Only updates the publisher cache; IPC is asynchronous.
+    void updatePanelMetadataLocked();
+
     static bool isValidPortProperty(PortProperty property);
     bool supportsProperty(PortProperty property) const;
     bool supportsPropertyLocked(PortProperty property) const;
@@ -425,6 +432,7 @@ private:
 
     const int32_t m_portId;
     mutable std::mutex m_mutex;
+    std::shared_ptr<::vcomponent::ipc::PanelMetadataPublisher> m_panelPublisher;
 
     // HFP-fed identity and capabilities (installed by the manager after parsing).
     std::string m_name;
