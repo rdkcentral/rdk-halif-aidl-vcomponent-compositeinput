@@ -299,6 +299,26 @@ void CompositeInputPort::updatePlaybackEligibilityLocked()
     m_mediaEligible = eligible;
 }
 
+void CompositeInputPort::tryAcquirePanelPublisher()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_panelPublisher)
+            return;
+    }
+
+    // Creation/start may block; never hold the port mutex here.
+    auto candidate = panelPublisher();
+    if (!candidate)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_panelPublisher)
+        m_panelPublisher = std::move(candidate);
+    // Replay current state, including changes made while acquisition ran.
+    updatePanelMetadataLocked();
+}
+
 void CompositeInputPort::updatePanelMetadataLocked()
 {
     if (!m_panelPublisher)
@@ -377,6 +397,12 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
               kLogPrefix,
               m_portId,
               rawCommandToken.c_str());
+
+    if (utCommand == UtCommand::CONNECTION_STATUS ||
+        utCommand == UtCommand::SIGNAL_STATUS ||
+        utCommand == UtCommand::VIDEO_MODE ||
+        utCommand == UtCommand::CLEAR_VIDEO_MODE)
+        tryAcquirePanelPublisher();
 
     if (utCommand == UtCommand::CONNECTION_STATUS)
     {
@@ -894,6 +920,8 @@ android::binder::Status CompositeInputPort::open(
 {
     LOGF_INFO("%s open entry port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     if (_aidl_return == nullptr || listener == nullptr)
     {
         LOGF_ERROR("%s open port=%d: null listener or _aidl_return", kLogPrefix, m_portId);
@@ -1018,6 +1046,8 @@ android::binder::Status CompositeInputPort::close(
     bool* _aidl_return)
 {
     LOGF_INFO("%s close entry port=%d", kLogPrefix, m_portId);
+
+    tryAcquirePanelPublisher();
 
     if (_aidl_return == nullptr || controller == nullptr)
     {
@@ -1183,6 +1213,8 @@ android::binder::Status CompositeInputPort::startFromController()
 {
     LOGF_INFO("%s start entry port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
     std::shared_ptr<const ::rdk::playback::Prepared> prepared;
@@ -1341,6 +1373,8 @@ android::binder::Status CompositeInputPort::startFromController()
 android::binder::Status CompositeInputPort::stopFromController()
 {
     LOGF_INFO("%s stop entry port=%d", kLogPrefix, m_portId);
+
+    tryAcquirePanelPublisher();
 
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
@@ -1759,6 +1793,8 @@ void CompositeInputPort::resetHardwareBaselineForBoot()
 {
     LOGF_INFO("%s resetHardwareBaselineForBoot port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     // Power-on baseline: nothing is plugged in and no signal has been reported.
@@ -1841,6 +1877,8 @@ void CompositeInputPort::runPendingDeathCleanupIfNeeded()
 
 void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
 {
+    tryAcquirePanelPublisher();
+
     LOGF_WARN("%s controller client died port=%d epoch=%llu: performing implicit "
               "stop() and close()",
               kLogPrefix,

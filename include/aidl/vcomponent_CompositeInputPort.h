@@ -411,6 +411,9 @@ private:
     void updatePlaybackEligibilityLocked();
     friend struct CompositeInputPortTestAccess;
 
+    // Caller must not hold m_mutex. Retry only when an update event arrives.
+    void tryAcquirePanelPublisher();
+
     // Caller holds m_mutex. Updates a local cache; transport IPC is asynchronous.
     void updatePanelMetadataLocked();
 
