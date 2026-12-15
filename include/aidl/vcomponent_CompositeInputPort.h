@@ -51,6 +51,8 @@
 
 #include <rdk/compositeinput_ipc/playback.h>
 #include <rdk/compositeinput_ipc/producer.h>
+#include <ipc/PanelMetadataPublisher.h>
+#include <memory>
 #include <cstdint>
 #include <mutex>
 #include <optional>
@@ -409,6 +411,9 @@ private:
     void updatePlaybackEligibilityLocked();
     friend struct CompositeInputPortTestAccess;
 
+    // Caller holds m_mutex. Updates a local cache; transport IPC is asynchronous.
+    void updatePanelMetadataLocked();
+
     static bool isValidPortProperty(PortProperty property);
     bool supportsProperty(PortProperty property) const;
     bool supportsPropertyLocked(PortProperty property) const;
@@ -443,6 +448,7 @@ private:
 
     const int32_t m_portId;
     mutable std::mutex m_mutex;
+    std::shared_ptr<::vcomponent::ipc::PanelMetadataPublisher> m_panelPublisher;
 
     // HFP-fed identity and capabilities (installed by the manager after parsing).
     std::string m_name;
