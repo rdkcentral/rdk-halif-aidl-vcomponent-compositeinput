@@ -30,7 +30,9 @@
 #include <chrono>
 #include <cmath>
 #include <initializer_list>
+#include <limits>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -74,6 +76,23 @@ constexpr const char* kHeightKey = "compositeinput.params.height";
 constexpr const char* kIsInterlacedKey = "compositeinput.params.isInterlaced";
 constexpr const char* kFrameRateKey = "compositeinput.params.frameRate";
 constexpr const char* kFpsKey = "compositeinput.params.fps";
+
+// Panel allows one connection per role; all CompositeInput ports share it.
+std::shared_ptr<::vcomponent::ipc::PanelMetadataPublisher> panelPublisher()
+{
+    static std::mutex mutex;
+    static std::weak_ptr<::vcomponent::ipc::PanelMetadataPublisher> shared;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto publisher = shared.lock();
+    if (!publisher)
+    {
+        publisher = std::make_shared<::vcomponent::ipc::PanelMetadataPublisher>();
+        if (!publisher->start(::vcomponent::ipc::SourceRole::COMPOSITE))
+            return {};
+        shared = publisher;
+    }
+    return publisher;
+}
 
 /**
  * @brief Return the first key of @p candidates that is present in @p kvp.
@@ -204,6 +223,7 @@ void CompositeInputPort::setMaxConcurrentStartedPorts(int32_t maxStartedPorts)
 
 CompositeInputPort::CompositeInputPort(int32_t portId)
     : m_portId(portId)
+    , m_panelPublisher(panelPublisher())
     , m_state(State::CLOSED)
     , m_preparation(::rdk::playback::compositeAssetRoot(),
         [](const std::string& result) { LOGF_INFO("Composite playback %s", result.c_str()); })
@@ -236,6 +256,8 @@ CompositeInputPort::CompositeInputPort(int32_t portId)
 
 CompositeInputPort::~CompositeInputPort()
 {
+    if (m_panelPublisher && m_portId >= 0)
+        m_panelPublisher->invalidate(static_cast<uint32_t>(m_portId));
     std::unique_ptr<::rdk::playback::ProducerRun> retiring;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -275,6 +297,60 @@ void CompositeInputPort::updatePlaybackEligibilityLocked()
         LOGF_INFO("Composite playback port=%d epoch=%llu eligible=%d",
             m_portId, static_cast<unsigned long long>(m_sessionEpoch), int(eligible));
     m_mediaEligible = eligible;
+}
+
+void CompositeInputPort::tryAcquirePanelPublisher()
+{
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_panelPublisher)
+            return;
+    }
+
+    // Creation/start may block; never hold the port mutex here.
+    auto candidate = panelPublisher();
+    if (!candidate)
+        return;
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_panelPublisher)
+        m_panelPublisher = std::move(candidate);
+    // Replay current state, including changes made while acquisition ran.
+    updatePanelMetadataLocked();
+}
+
+void CompositeInputPort::updatePanelMetadataLocked()
+{
+    if (!m_panelPublisher)
+    {
+        LOGF_WARN("%s Panel metadata publisher unavailable port=%d", kLogPrefix, m_portId);
+        return;
+    }
+    ::vcomponent::ipc::VideoMetadata metadata{};
+    // Input-signal timing, not proof of playback eligibility or scanout.
+    bool valid = m_state == State::STARTED && m_cachedStatus.connected &&
+        m_cachedStatus.signalStatus == SignalStatus::STABLE &&
+        m_cachedStatus.detectedResolution.has_value();
+    if (valid)
+    {
+        const auto& mode = *m_cachedStatus.detectedResolution;
+        const double scaledRate = static_cast<double>(mode.frameRateInHz) * 1000.0;
+        valid = mode.pixelWidth > 0 && mode.pixelHeight > 0 &&
+            std::isfinite(scaledRate) && scaledRate >= 0.5 &&
+            scaledRate <= std::numeric_limits<int32_t>::max();
+        if (valid)
+        {
+            const auto rate = static_cast<int32_t>(std::llround(scaledRate));
+            const auto divisor = std::gcd(rate, int32_t{1000});
+            metadata = {mode.pixelWidth, mode.pixelHeight, rate / divisor,
+                        1000 / divisor, 1}; // HAL DynamicRange::SDR
+        }
+    }
+    const auto port = static_cast<uint32_t>(m_portId);
+    const bool accepted = valid ? m_panelPublisher->publish(port, metadata) :
+                                  m_panelPublisher->invalidate(port);
+    if (!accepted)
+        LOGF_WARN("%s Panel metadata rejected port=%d", kLogPrefix, m_portId);
 }
 
 void CompositeInputPort::setPortInfo(const std::string& name, const std::string& description)
@@ -322,6 +398,12 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
               m_portId,
               rawCommandToken.c_str());
 
+    if (utCommand == UtCommand::CONNECTION_STATUS ||
+        utCommand == UtCommand::SIGNAL_STATUS ||
+        utCommand == UtCommand::VIDEO_MODE ||
+        utCommand == UtCommand::CLEAR_VIDEO_MODE)
+        tryAcquirePanelPublisher();
+
     if (utCommand == UtCommand::CONNECTION_STATUS)
     {
         if (!ut_kvp_fieldPresent(kvp, kConnectedKey))
@@ -348,6 +430,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
             }
 
             updatePlaybackEligibilityLocked();
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
         }
 
@@ -409,6 +492,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
             }
 
             updatePlaybackEligibilityLocked();
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
             signalEventListeners = m_eventListeners;
             publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -497,6 +581,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
             m_cachedStatus.signalStatus = SignalStatus::STABLE;
 
             updatePlaybackEligibilityLocked();
+            updatePanelMetadataLocked();
             controllerListener = m_controllerListener;
 
             const bool publishTelemetry = (m_state == State::STARTING || m_state == State::STARTED);
@@ -532,6 +617,7 @@ void CompositeInputPort::handleUTControlPlaneMessage(ut_kvp_instance_t* kvp)
         std::lock_guard<std::mutex> lock(m_mutex);
         m_cachedStatus.detectedResolution = std::nullopt;
         updatePlaybackEligibilityLocked();
+        updatePanelMetadataLocked();
         return;
     }
 
@@ -834,6 +920,8 @@ android::binder::Status CompositeInputPort::open(
 {
     LOGF_INFO("%s open entry port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     if (_aidl_return == nullptr || listener == nullptr)
     {
         LOGF_ERROR("%s open port=%d: null listener or _aidl_return", kLogPrefix, m_portId);
@@ -958,6 +1046,8 @@ android::binder::Status CompositeInputPort::close(
     bool* _aidl_return)
 {
     LOGF_INFO("%s close entry port=%d", kLogPrefix, m_portId);
+
+    tryAcquirePanelPublisher();
 
     if (_aidl_return == nullptr || controller == nullptr)
     {
@@ -1123,6 +1213,8 @@ android::binder::Status CompositeInputPort::startFromController()
 {
     LOGF_INFO("%s start entry port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
     std::shared_ptr<const ::rdk::playback::Prepared> prepared;
@@ -1281,6 +1373,8 @@ android::binder::Status CompositeInputPort::startFromController()
 android::binder::Status CompositeInputPort::stopFromController()
 {
     LOGF_INFO("%s stop entry port=%d", kLogPrefix, m_portId);
+
+    tryAcquirePanelPublisher();
 
     State oldState;
     std::vector<android::sp<ICompositeInputEventListener>> eventListeners;
@@ -1699,6 +1793,8 @@ void CompositeInputPort::resetHardwareBaselineForBoot()
 {
     LOGF_INFO("%s resetHardwareBaselineForBoot port=%d", kLogPrefix, m_portId);
 
+    tryAcquirePanelPublisher();
+
     std::lock_guard<std::mutex> lock(m_mutex);
 
     // Power-on baseline: nothing is plugged in and no signal has been reported.
@@ -1707,6 +1803,7 @@ void CompositeInputPort::resetHardwareBaselineForBoot()
     m_cachedStatus.signalStatus = SignalStatus::NO_SIGNAL;
     m_cachedStatus.detectedResolution = std::nullopt;
     updatePlaybackEligibilityLocked();
+    updatePanelMetadataLocked();
 
     if (supportsPropertyLocked(PortProperty::SIGNAL_STRENGTH))
     {
@@ -1737,6 +1834,7 @@ CompositeInputPort::setStateLocked(State nextState, State* oldState)
 
     m_state = nextState;
     m_cachedStatus.active = (nextState == State::STARTED);
+    updatePanelMetadataLocked();
     return m_eventListeners;
 }
 
@@ -1779,6 +1877,8 @@ void CompositeInputPort::runPendingDeathCleanupIfNeeded()
 
 void CompositeInputPort::cleanupAfterControllerDeath(std::uint64_t sessionEpoch)
 {
+    tryAcquirePanelPublisher();
+
     LOGF_WARN("%s controller client died port=%d epoch=%llu: performing implicit "
               "stop() and close()",
               kLogPrefix,
